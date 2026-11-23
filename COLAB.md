@@ -29,7 +29,7 @@ uv venv /content/venv --python 3.11
 
 The venv has no `pip` module. Install with `uv pip install --python /content/venv/bin/python`. Run every stage with `/content/venv/bin/python`, not the system `python`.
 
-`colab_setup.sh` installs the CUDA 12.6 compiler and library headers, fills in GLM, and swaps the CuPy pin. Source it before building extensions:
+`colab_setup.sh` applies the fixes below on a fresh machine: CUDA 12.6, the library headers, GLM, Recast, the CuPy pin, the Hugging Face cache link, the checkout patches in `patch_hyworld.py`, and the pinned utils3d, MoGe, gsplat, pytorch3d, recast, and rtree installs. Run it after the Python 3.11 venv exists. A second run skips work that is already in place.
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-12.6

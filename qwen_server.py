@@ -3,16 +3,25 @@
 import base64
 import io
 import json
+import os
 import threading
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
-MODEL_PATH = "/content/hf/hub/models--Qwen--Qwen3-VL-8B-Instruct/snapshots/0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
 MODEL_NAME = "Qwen/Qwen3-VL-8B-Instruct"
+
+
+def model_path() -> str:
+    root = Path(os.environ.get("HF_HOME", "/content/hf")) / "hub" / "models--Qwen--Qwen3-VL-8B-Instruct" / "snapshots"
+    snaps = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    if not snaps:
+        raise SystemExit(f"Qwen weights not found under {root}")
+    return str(snaps[-1])
 
 model = None
 processor = None
@@ -27,12 +36,14 @@ def load_model():
         if model is not None:
             return
         print("loading qwen", flush=True)
+        snapshot = model_path()
+        print("qwen snapshot", snapshot, flush=True)
         model = Qwen3VLForConditionalGeneration.from_pretrained(
-            MODEL_PATH,
+            snapshot,
             torch_dtype=torch.bfloat16,
             attn_implementation="sdpa",
         ).to("cuda").eval()
-        processor = AutoProcessor.from_pretrained(MODEL_PATH)
+        processor = AutoProcessor.from_pretrained(snapshot)
         image_processor = getattr(processor, "image_processor", None)
         if image_processor is not None and hasattr(image_processor, "max_pixels"):
             image_processor.max_pixels = 1280 * 28 * 28
