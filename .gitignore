@@ -1,0 +1,9 @@
+.venv/
+certs/
+.env
+tiles/
+scenes/
+public/jobs/
+__pycache__/
+vendor/__pycache__/
+*.pyc

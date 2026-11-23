@@ -1,0 +1,107 @@
+"""Cut cars and people out of a panorama the way the street-splat repos do.
+
+SAM 3 gets one concept at a time ("person", "car", ...). The masks are
+dilated so the outline does not survive, then those pixels are filled.
+mask.png is 0 on the removed pixels and 255 everywhere else, which is the
+convention the 3DGS trainers use to ignore a moving object.
+"""
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+CONCEPTS = ("person", "car", "truck", "bus", "motorcycle", "bicycle")
+_MODEL = None
+_PROCESSOR = None
+
+
+def clean(image: Image.Image) -> tuple[Image.Image, Image.Image]:
+    wrapped, pad = _wrap(image.convert("RGB"), image.width // 20)
+    small, scale = _fit(wrapped, 2048)
+    mask = _segment(small)
+    if scale != 1:
+        mask = mask.resize(wrapped.size, Image.Resampling.NEAREST)
+    mask = mask.filter(ImageFilter.MaxFilter(9))
+    mask = _unwrap(mask, pad)
+    filled = _inpaint(image.convert("RGB"), mask)
+    return filled, Image.eval(mask, lambda value: 0 if value else 255)
+
+
+def _segment(image: Image.Image) -> Image.Image:
+    model, processor = _sam()
+    import torch
+
+    combined = np.zeros((image.height, image.width), dtype=bool)
+    for concept in CONCEPTS:
+        inputs = processor(images=image, text=concept, return_tensors="pt")
+        inputs = {key: value.to(model.device) if hasattr(value, "to") else value for key, value in inputs.items()}
+        with torch.no_grad():
+            outputs = model(**inputs)
+        results = processor.post_process_instance_segmentation(
+            outputs,
+            threshold=0.5,
+            mask_threshold=0.5,
+            target_sizes=inputs["original_sizes"].tolist(),
+        )[0]
+        for mask in results.get("masks") or []:
+            combined |= np.squeeze(_numpy(mask)) > 0.5
+    return Image.fromarray(combined.astype(np.uint8) * 255)
+
+
+def _sam():
+    global _MODEL, _PROCESSOR
+    if _MODEL is not None:
+        return _MODEL, _PROCESSOR
+    try:
+        import torch
+        from transformers import Sam3Model, Sam3Processor
+    except ImportError as exc:
+        raise RuntimeError(
+            "SAM 3 is not installed. pip install -r requirements-sam.txt"
+        ) from exc
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    _MODEL = Sam3Model.from_pretrained("facebook/sam3").to(device)
+    _MODEL.eval()
+    _PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3")
+    return _MODEL, _PROCESSOR
+
+
+def _numpy(mask):
+    if hasattr(mask, "detach"):
+        mask = mask.detach().float().cpu().numpy()
+    return np.asarray(mask)
+
+
+def _fit(image: Image.Image, longest: int) -> tuple[Image.Image, float]:
+    scale = longest / max(image.size)
+    if scale >= 1:
+        return image, 1
+    size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
+    return image.resize(size, Image.Resampling.BILINEAR), scale
+
+
+def _wrap(image: Image.Image, pad: int) -> tuple[Image.Image, int]:
+    if pad <= 0:
+        return image, 0
+    canvas = Image.new("RGB", (image.width + 2 * pad, image.height))
+    canvas.paste(image.crop((image.width - pad, 0, image.width, image.height)), (0, 0))
+    canvas.paste(image, (pad, 0))
+    canvas.paste(image.crop((0, 0, pad, image.height)), (image.width + pad, 0))
+    return canvas, pad
+
+
+def _unwrap(mask: Image.Image, pad: int) -> Image.Image:
+    if pad <= 0:
+        return mask
+    return mask.crop((pad, 0, mask.width - pad, mask.height))
+
+
+def _inpaint(image: Image.Image, remove: Image.Image) -> Image.Image:
+    hole = np.array(remove) > 127
+    if not hole.any():
+        return image
+    import cv2
+
+    source = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+    flag = np.where(hole, 255, 0).astype(np.uint8)
+    filled = cv2.inpaint(source, flag, 5, cv2.INPAINT_TELEA)
+    return Image.fromarray(cv2.cvtColor(filled, cv2.COLOR_BGR2RGB))

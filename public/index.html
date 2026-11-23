@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>streetwalk</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 15px/1.4 system-ui, sans-serif; }
+    #bar { display: flex; gap: 8px; padding: 10px; align-items: center; }
+    #query { flex: 1; padding: 8px 10px; border-radius: 8px; border: 0; }
+    button { padding: 8px 14px; border: 0; border-radius: 8px; background: #fff; color: #111; font-weight: 600; }
+    button:disabled { opacity: 0.5; }
+    #map { height: 42vh; }
+    #status { padding: 0 12px 8px; color: #bbb; }
+    #preview { display: none; width: 100%; max-height: 28vh; object-fit: cover; background: #000; }
+    #view { position: fixed; inset: 0; display: none; }
+    #view.active { display: block; }
+    canvas { width: 100%; height: 100%; display: block; }
+    #hud { position: absolute; left: 12px; bottom: 12px; right: 12px; display: flex; justify-content: space-between; gap: 8px; pointer-events: none; }
+    #hud button, #hud a { pointer-events: auto; color: #111; background: #fff; text-decoration: none; padding: 8px 14px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <input id="query" placeholder="Place name, or click the map" />
+    <button id="go">Walk here</button>
+  </div>
+  <div id="map"></div>
+  <p id="status">Street View 360 goes straight in. The panorama model is skipped. The GPU expands it into a walkable splat.</p>
+  <img id="preview" alt="Street View 360" />
+  <div id="view">
+    <canvas id="canvas"></canvas>
+    <div id="hud">
+      <button id="back" type="button">Back</button>
+      <a id="marble" href="#" target="_blank" rel="noreferrer">Open in Marble</a>
+    </div>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.181.0/build/three.module.js",
+      "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js"
+    }
+  }
+  </script>
+  <script type="module">
+    import * as THREE from "three";
+    import { SparkRenderer, SparkXr, SparkControls, SplatMesh } from "@sparkjsdev/spark";
+
+    const query = document.querySelector("#query");
+    const status = document.querySelector("#status");
+    const go = document.querySelector("#go");
+    const view = document.querySelector("#view");
+    const canvas = document.querySelector("#canvas");
+    const marbleLink = document.querySelector("#marble");
+    const preview = document.querySelector("#preview");
+
+    const map = L.map("map").setView([37.7955, -122.3937], 16);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap",
+      maxZoom: 19,
+    }).addTo(map);
+    let marker = L.marker([37.7955, -122.3937]).addTo(map);
+    map.on("click", (event) => {
+      const { lat, lng } = event.latlng;
+      marker.setLatLng([lat, lng]);
+      query.value = `${lat.toFixed(6)},${lng.toFixed(6)}`;
+    });
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111111);
+    const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 500);
+    const localFrame = new THREE.Group();
+    scene.add(localFrame);
+    localFrame.add(camera);
+
+    const spark = new SparkRenderer({
+      renderer,
+      maxStdDev: Math.sqrt(4),
+      view: { sort32: true, sort360: true },
+    });
+    scene.add(spark);
+
+    const controls = new SparkControls({ canvas });
+    controls.fpsMovement.xr = renderer.xr;
+    controls.fpsMovement.moveSpeed = 2.2;
+
+    new SparkXr({
+      renderer,
+      referenceSpaceType: "local-floor",
+      frameBufferScaleFactor: 0.8,
+    });
+
+    let mesh = null;
+    function resize() {
+      const width = view.clientWidth || window.innerWidth;
+      const height = view.clientHeight || window.innerHeight;
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      renderer.setSize(width, height, false);
+    }
+    window.addEventListener("resize", resize);
+
+    renderer.setAnimationLoop(() => {
+      if (!view.classList.contains("active")) return;
+      controls.update(localFrame);
+      renderer.render(scene, camera);
+    });
+
+    async function showSplat(url, scale) {
+      if (mesh) {
+        scene.remove(mesh);
+        mesh.dispose?.();
+        mesh = null;
+      }
+      view.classList.add("active");
+      resize();
+      localFrame.position.set(0, 0, 0);
+      localFrame.quaternion.identity();
+      status.textContent = "loading the splat onto the headset";
+      mesh = new SplatMesh({ url });
+      mesh.quaternion.set(1, 0, 0, 0);
+      if (scale) mesh.scale.setScalar(scale);
+      scene.add(mesh);
+      await mesh.initialized;
+      status.textContent = "walk with the sticks. WASD on the desktop.";
+    }
+
+    document.querySelector("#back").onclick = () => {
+      view.classList.remove("active");
+      map.invalidateSize();
+    };
+
+    go.onclick = async () => {
+      const text = query.value.trim();
+      if (!text) return;
+      go.disabled = true;
+      status.textContent = "starting";
+      try {
+        const created = await fetch("/api/walk", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: text }),
+        });
+        if (!created.ok) throw new Error(await created.text());
+        const { id } = await created.json();
+        for (;;) {
+          const response = await fetch(`/api/jobs/${id}`);
+          const job = await response.json();
+          if (job.status === "error") throw new Error(job.error || "failed");
+          if (job.pano) {
+            preview.src = job.pano;
+            preview.style.display = "block";
+          }
+          if (job.status === "ready" && job.spz) {
+            marbleLink.href = job.spz;
+            await showSplat(job.spz, job.scale);
+            break;
+          }
+          if (job.status === "scene ready") {
+            status.textContent = `360 saved (${job.width}×${job.height}). On the GPU: bash ${job.script}`;
+            break;
+          }
+          status.textContent = job.status;
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        go.disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>
