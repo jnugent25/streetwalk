@@ -30,6 +30,7 @@ def write_run_script(scene_dir: Path, result_dir: Path, nproc: int = 1) -> Path:
     steps = gpu_steps(nproc)
     fsdp = " --fsdp" if nproc > 1 else ""
     devices = ",".join(str(i) for i in range(nproc))
+    captioner = ROOT / "caption_clips.py"
     script = scene_dir / "run.sh"
     script.write_text(
         f"""#!/bin/bash
@@ -38,6 +39,13 @@ HYWORLD_ROOT="${{HYWORLD_ROOT:-{os.environ.get("HYWORLD_ROOT", "")}}}"
 LLM_ADDR="${{LLM_ADDR:-127.0.0.1}}"
 LLM_PORT="${{LLM_PORT:-8000}}"
 LLM_NAME="${{LLM_NAME:-Qwen/Qwen3-VL-8B-Instruct}}"
+SKIP_CAPTIONS="${{SKIP_CAPTIONS:-0}}"
+# On Colab the venv python is not on PATH; the system python has none of the
+# packages. Default to the venv when it exists.
+PY="${{PY:-}}"
+if [[ -z "$PY" ]]; then
+  if [[ -x /content/venv/bin/python ]]; then PY=/content/venv/bin/python; else PY=python; fi
+fi
 TARGET={shlex.quote(str(scene_dir))}
 RESULT={shlex.quote(str(result_dir))}
 NPROC={nproc}
@@ -47,22 +55,44 @@ if [[ -z "$HYWORLD_ROOT" || ! -d "$HYWORLD_ROOT/hyworld2/worldgen" ]]; then
 fi
 cd "$HYWORLD_ROOT/hyworld2/worldgen"
 
-python traj_generate.py --target_path "$TARGET" \\
+"$PY" traj_generate.py --target_path "$TARGET" \\
   --llm_addr "$LLM_ADDR" --llm_port "$LLM_PORT" --llm_name "$LLM_NAME" \\
   --apply_nav_traj --apply_up_route --apply_recon_iteration --force_vlm
 
-CUDA_VISIBLE_DEVICES={devices} torchrun --nproc_per_node "$NPROC" traj_render.py \\
+CUDA_VISIBLE_DEVICES={devices} "$PY" -m torch.distributed.run --nproc_per_node "$NPROC" traj_render.py \\
   --target_path "$TARGET" \\
   --llm_addr "$LLM_ADDR" --llm_port "$LLM_PORT" --llm_name "$LLM_NAME"
 
-CUDA_VISIBLE_DEVICES={devices} torchrun --nproc_per_node "$NPROC" video_gen.py \\
+# Stage 3 reads traj_caption.json next to every render.mp4 and raises
+# FileNotFoundError without it. Render does not write captions, so run the
+# captioner between the two. Qwen must be listening on $LLM_PORT.
+if [ "$SKIP_CAPTIONS" != "1" ]; then
+  CAPTIONER="{captioner}"
+  # The script is generated on one machine and may run on another.
+  if [ ! -f "$CAPTIONER" ]; then
+    for candidate in /content/streetwalk/caption_clips.py \\
+                     "$HYWORLD_ROOT/../streetwalk/caption_clips.py"; do
+      if [ -f "$candidate" ]; then CAPTIONER="$candidate"; break; fi
+    done
+  fi
+  if [ -f "$CAPTIONER" ]; then
+    "$PY" "$CAPTIONER" --target "$TARGET"
+  else
+    echo "caption_clips.py not found; set SKIP_CAPTIONS=1 or fix the path" >&2
+    exit 1
+  fi
+fi
+
+CUDA_VISIBLE_DEVICES={devices} "$PY" -m torch.distributed.run --nproc_per_node "$NPROC" video_gen.py \\
   --target_path "$TARGET"{fsdp}
 
-CUDA_VISIBLE_DEVICES={devices} torchrun --nproc_per_node "$NPROC" gen_gs_data.py \\
-  --root_path "$TARGET" --save_normal --split_sky
+CUDA_VISIBLE_DEVICES={devices} "$PY" -m torch.distributed.run --nproc_per_node "$NPROC" gen_gs_data.py \\
+  --root_path "$TARGET" --save_normal --split_sky --split_align
 
-CUDA_VISIBLE_DEVICES={devices} python -m world_gs_trainer default \\
-  --data_dir "$TARGET/gs_data" --result_dir "$RESULT" \\
+# --disable_viewer matters: without it the trainer opens a viser server and
+# sleeps forever at the end, and the stage never returns.
+CUDA_VISIBLE_DEVICES={devices} "$PY" -m world_gs_trainer default \\
+  --data_dir "$TARGET/gs_data" --result_dir "$RESULT" --disable_viewer \\
   --max_steps {steps} --save_steps {steps} --eval_steps {steps} --ply_steps {steps} \\
   --save_ply --convert_to_spz --disable_video \\
   --use_scale_regularization --antialiased \\

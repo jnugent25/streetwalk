@@ -1,6 +1,29 @@
 # Colab runbook
 
-HY-World 2.0 on one L4. Read this before the next GPU session. The runtime disk is wiped when the machine is deleted, so the weights and the Python environment have to be built again. The scene outputs are copied to this repo under `scenes/champs-elysees/colab/` before shutdown.
+HY-World 2.0 on one Colab GPU. Works on an L4 (22.5 GB, Ada) or a G4 (95.6 GB, Blackwell). Read this before the next GPU session. The runtime disk is wiped when the machine is deleted, so the weights and the Python environment have to be built again. The scene outputs are copied to this repo under `scenes/champs-elysees/colab/` before shutdown.
+
+## Picking a machine
+
+`colab_gpu.py` asks for a G4 first and falls back to an L4, because only one of them is usually free:
+
+```bash
+python3 colab_gpu.py up        # G4, else L4
+python3 colab_gpu.py probe     # what was actually assigned
+python3 colab_gpu.py setup     # upload and run colab_setup.sh
+python3 colab_gpu.py check     # torch and extensions match the GPU
+python3 colab_gpu.py down      # release it
+```
+
+The two machines disagree on three things, and `colab_setup.sh` reads the GPU and picks the matching set:
+
+| | L4 | G4 |
+|---|---|---|
+| Capability | `sm_89` (Ada) | `sm_120` (Blackwell) |
+| CUDA toolkit | 12.6 | 12.8 |
+| torch wheel | `2.7.1+cu126` | `2.7.1+cu128` |
+| Compute units/hour | about 1.5 | about 9 |
+
+A `cu126` torch on a G4 imports and then fails at the first kernel with "no kernel image is available". A `cu128` wheel ships no `sm_89` binary. The arch, the toolkit, and the torch tag have to travel together, which is why the script detects rather than hardcodes. It also re-checks torch on every run, because a later `pip install -r requirements.txt` picks the plain cu126 wheel and quietly undoes it.
 
 ## Where the last run stopped
 
@@ -16,7 +39,26 @@ Five stages, from `pipeline.py`:
 4. Build splat data. `gen_gs_data.py`. Not started.
 5. Train the splat. `world_gs_trainer`. Not started.
 
-Do not start stage 3 until every rendered clip has a caption. WorldStereo uses that text.
+Do not start stage 3 until every rendered clip has a caption. WorldStereo uses that text. `pipeline.py` now runs `caption_clips.py` between stages 2 and 3 for this reason; set `SKIP_CAPTIONS=1` only when the captions already exist.
+
+## What stages 3 to 5 will hit
+
+Read from the upstream code, not guessed. These are the failures waiting on a fresh machine.
+
+**Stage 3 needs WorldMirror.** `video_gen.py` builds a `PanoramaMemoryBank`, which shells out to `torchrun -m worldrecon.pipeline` from inside the stage-3 rank. Two consequences:
+
+- `worldrecon` is the sibling package `hyworld2/worldrecon`, not part of `worldgen`. It needs `worldrecon.pipeline` importable, so `PYTHONPATH` must include `hyworld2` and the checkout must be the full repo, not just `worldgen`.
+- The nested `torchrun` inherits `MASTER_PORT` and `RANK` from the outer one. `patch_hyworld.py` gives the child a free port and strips the distributed env. Without that it either cannot bind the store or joins the parent's rendezvous and hangs.
+
+**FlashAttention is optional.** `worldrecon`'s attention imports `flash_attn_interface`, falls back to `flash_attn`, and `patch_hyworld.py` adds a third fallback to torch's `scaled_dot_product_attention`. `flash-attn` publishes only an sdist so it compiles for a long time; if that fails or you skip it, the SDPA path runs. It is slower and uses more memory, which matters on an L4 more than a G4.
+
+**Stage 5 imports three packages at module load**: `nerfview`, `fused_ssim`, and (for `--convert_to_spz`) `spz`. HY-World lists all three in `requirements_git.txt`, which the earlier setup skipped. `nerfview` and `fused_ssim` are pinned commits; `spz` has no cp311 wheel on PyPI, so it builds from the tagged source. All three are in `colab_setup.sh` now.
+
+**The trainer hangs without `--disable_viewer`.** At the end of `main` it opens a viser server and sleeps for a million seconds. `pipeline.py` passed neither `--disable_viewer` nor `torchrun`, so on one GPU nothing turned it off. Both are fixed.
+
+**Stage 5 needs `align_points.ply`.** `--use_anchor_protection` reads `points_is_align`, which the parser fills from `align_points.ply`. Stage 4 only writes that file with `--split_align`, which `pipeline.py` did not pass. Without it the align mask is all false and protection silently does nothing. Fixed in `pipeline.py`.
+
+**Memory.** On an L4, stage 3 cannot hold the 35 GB WorldStereo transformer and the 23 GB FP32 UMT5 encoder at once. The code has no CPU offload for the text encoder; it moves it to the device. On a G4 both fit and stage 3 should run as written. That offload is still unwritten, and it is the only item here that is a design gap rather than a bug.
 
 ## Machine setup that actually worked
 
@@ -27,7 +69,7 @@ uv python install 3.11
 uv venv /content/venv --python 3.11
 ```
 
-The venv has no `pip` module. Install with `uv pip install --python /content/venv/bin/python`. Run every stage with `/content/venv/bin/python`, not the system `python`.
+The venv has no `pip` module. Install with `uv pip install --python /content/venv/bin/python`. Run every stage with `/content/venv/bin/python`, not the system `python`. `pipeline.py` now defaults `PY` to `/content/venv/bin/python` when it exists and calls every stage, including `torch.distributed.run`, through it.
 
 `colab_setup.sh` applies the fixes below on a fresh machine: CUDA 12.6, the library headers, GLM, Recast, the CuPy pin, the Hugging Face cache link, the checkout patches in `patch_hyworld.py`, and the pinned utils3d, MoGe, gsplat, pytorch3d, recast, and rtree installs. Run it after the Python 3.11 venv exists. A second run skips work that is already in place.
 
@@ -117,4 +159,22 @@ Stage 2, only after Qwen is not on the GPU. The point renderer needs about 5 GB 
 
 If the renders already exist, do not rerun stage 2. It redraws every clip. Run `caption_clips.py` instead.
 
-Stage 3 is `video_gen.py`. It loads WorldStereo. On this L4 the text encoder and the 35 GB transformer cannot stay resident together. That offload is not written yet.
+Stage 3 is `video_gen.py`. It loads WorldStereo, then builds a memory bank that shells out to WorldMirror. On a G4 the text encoder and the 35 GB transformer both fit. On an L4 they do not, and that offload is still unwritten.
+
+Set `PYTHONPATH` to include `hyworld2` as well as `hyworld2/worldgen` for this stage, or the nested `worldrecon.pipeline` import fails:
+
+```bash
+export PYTHONPATH=/content/HY-World-2.0/hyworld2:/content/HY-World-2.0/hyworld2/worldgen
+/content/venv/bin/python -m torch.distributed.run --nproc_per_node 1 video_gen.py \
+  --target_path /content/streetwalk/champs
+```
+
+Stage 5 also needs `--disable_viewer` and `--split_align` on stage 4, both already in `pipeline.py`.
+
+## Before starting a stage
+
+```bash
+python3 colab_gpu.py check
+```
+
+That fails fast if torch or the compiled extensions belong to the other GPU. It is cheaper than discovering it after the models load.

@@ -4,12 +4,21 @@ SAM 3 gets one concept at a time ("person", "car", ...). The masks are
 dilated so the outline does not survive, then those pixels are filled.
 mask.png is 0 on the removed pixels and 255 everywhere else, which is the
 convention the 3DGS trainers use to ignore a moving object.
+
+The repo is gated, so a Hugging Face token is required to download it. Put
+HF_TOKEN in .env (gitignored). SAM_MODEL selects the repo; it must be one with
+a Transformers layout (`model.safetensors` + config), which is `facebook/sam3`.
+Do not use `facebook/sam3.1`: it ships only a .pt file and has no Transformers
+integration, so `from_pretrained` cannot load it.
 """
+
+import os
 
 import numpy as np
 from PIL import Image, ImageFilter
 
 CONCEPTS = ("person", "car", "truck", "bus", "motorcycle", "bicycle")
+SAM_MODEL = os.environ.get("SAM_MODEL", "facebook/sam3")
 _MODEL = None
 _PROCESSOR = None
 
@@ -58,10 +67,18 @@ def _sam():
         raise RuntimeError(
             "SAM 3 is not installed. pip install -r requirements-sam.txt"
         ) from exc
+
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise RuntimeError(
+            f"{SAM_MODEL} is gated and no token was found. Set HF_TOKEN in .env "
+            "(gitignored) with read access to the repo."
+        )
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    _MODEL = Sam3Model.from_pretrained("facebook/sam3").to(device)
+    _MODEL = Sam3Model.from_pretrained(SAM_MODEL, token=token).to(device)
     _MODEL.eval()
-    _PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3")
+    _PROCESSOR = Sam3Processor.from_pretrained(SAM_MODEL, token=token)
     return _MODEL, _PROCESSOR
 
 

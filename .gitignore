@@ -7,3 +7,8 @@ public/jobs/
 __pycache__/
 vendor/__pycache__/
 *.pyc
+
+# Generated locally: 2 GB of derived views, not source.
+prep/
+batch_plan.sh
+*.tar.gz

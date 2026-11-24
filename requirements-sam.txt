@@ -1,4 +1,21 @@
+# SAM 3 for clean_panos.py. Optional: the reconstruction runs without it.
+#
+# Version floor matters. transformers 4.x has no sam3 module at all (404 on
+# models/sam3 for 4.57 and 4.58), so `>=4.57` installed a version that cannot
+# import Sam3Model. SAM 3 first appears in 5.0.
+#
+# Class names matter too: transformers exposes Sam3Model and Sam3Processor.
+# There is no Sam3VideoModel or Sam3VideoProcessor in any release, even though
+# facebook/sam3's config declares architectures: ["Sam3VideoModel"]. Loading
+# that checkpoint through Sam3Model is supported: its docstring says sam3_video
+# weights are a superset of the image-only weights and the type-mismatch warning
+# can be ignored.
+#
+# Do not pin transformers exactly here: the HY-World checkout needs 5.2.0 and a
+# mismatch will break the other stages. Use a floor only.
+transformers>=5.0
 torch
-transformers>=4.57
 opencv-python-headless
 numpy
+huggingface_hub
+python-dotenv
