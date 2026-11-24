@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -118,7 +119,13 @@ def _prepare_segment(scene, pdir, seg, run_index, args, out_root, index) -> None
             dest.write_bytes(hit[0].read_bytes())
         chosen.append(dest)
 
+    # Clear any previous split. The packer writes into images/ without clearing
+    # it, so a re-run with a different heading count leaves the old PNGs in place
+    # and the view count silently stays at the old number.
     img_dir = cluster / "images"
+    if img_dir.is_dir():
+        shutil.rmtree(img_dir)
+    img_dir.mkdir(parents=True, exist_ok=True)
     # Pass the same tolerance used to build the cluster. The packer re-walks the
     # spacing itself, so a default 25 here would stop at the first wider gap and
     # split only the first panorama.

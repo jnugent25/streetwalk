@@ -51,7 +51,12 @@ def _segment(image: Image.Image) -> Image.Image:
             mask_threshold=0.5,
             target_sizes=inputs["original_sizes"].tolist(),
         )[0]
-        for mask in results.get("masks") or []:
+        # post_process returns masks as a tensor, so `results.get("masks") or []`
+        # raises "Boolean value of Tensor ... is ambiguous". Test for None only.
+        masks = results.get("masks")
+        if masks is None:
+            continue
+        for mask in masks:
             combined |= np.squeeze(_numpy(mask)) > 0.5
     return Image.fromarray(combined.astype(np.uint8) * 255)
 

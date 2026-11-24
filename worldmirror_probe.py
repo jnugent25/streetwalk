@@ -32,7 +32,11 @@ from PIL import Image
 # the real pipeline uses.
 FOV_X = 120.0
 FOV_Y = 90.0
-RES_H = 480
+# Split height. A 120x90 crop of a 4096-wide panorama carries about 1365x788 of
+# real detail, so 480 was discarding two thirds of it before any model saw the
+# image: 832x480 is 61% of native, and a downstream resize to long-side 768 left
+# 32%. 788 is the native ceiling; go beyond it and the splitter is interpolating.
+RES_H = 760
 # Eight headings around the horizon. 120 degree FOV with 45 degree steps means
 # heavy overlap, which is what WorldMirror needs for matching.
 HEADINGS = range(0, 360, 45)

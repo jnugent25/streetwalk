@@ -12,3 +12,6 @@ vendor/__pycache__/
 prep/
 batch_plan.sh
 *.tar.gz
+
+# Generated splat viewers: 90-130 MB each, rebuild with splat-transform.
+public/splats/

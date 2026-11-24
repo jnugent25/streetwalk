@@ -50,6 +50,10 @@ def main() -> None:
     parser.add_argument("--out", default="batch_plan.sh")
     parser.add_argument("--window", type=int, default=32, help="views per run (<=50)")
     parser.add_argument("--step", type=int, default=24, help="views to advance (overlap = window-step)")
+    parser.add_argument("--headings", type=int, default=2,
+                        help="views per panorama. Two gives distinct viewpoints; eight "
+                             "spreads the same 32-view window over far fewer positions, "
+                             "which is what made the first attempt incoherent.")
     parser.add_argument("--long-side", type=int, default=768)
     parser.add_argument("--model", default="Edisoneh/InfiniSplat-v2")
     parser.add_argument("--only", nargs="*", default=None, help="limit to these segments")
@@ -178,7 +182,7 @@ def main() -> None:
         '    [ -f "$d/panos.json" ] || continue',
         '    n=$(ls "$d/panos"/*.jpg 2>/dev/null | wc -l)',
         '    "$PY" /content/streetwalk/worldmirror_probe.py --root "$d" \\',
-        '      --panos "$n" --headings 8 --max-gap 50 --out "$d" >> "$LOG" 2>&1',
+        f'      --panos "$n" --headings {args.headings} --max-gap 50 --out "$d" >> "$LOG" 2>&1',
         '  done',
         'fi',
     ]
