@@ -65,8 +65,6 @@ def main() -> None:
                     help="drop Gaussians whose sigmoid(opacity) is below this")
     ap.add_argument("--dry-run", action="store_true",
                     help="report what would be dropped, write nothing")
-    ap.add_argument("--sample", type=int, default=0,
-                    help="cap the kNN query to this many points for a fast estimate")
     args = ap.parse_args()
 
     from scipy.spatial import cKDTree
@@ -79,14 +77,14 @@ def main() -> None:
     keep = np.ones(n, dtype=bool)
 
     # --- density: isolated points are floaters ------------------------------
-    # Query on a sample if asked, but classify every point against that tree.
-    budget = args.sample or n
-    idx = (np.random.default_rng(0).choice(n, min(budget, n), replace=False)
-           if budget < n else np.arange(n))
-    tree = cKDTree(pts[idx])
-    k = min(args.knn_k, len(idx))
-    dist, _ = tree.query(pts, k=k, workers=-1)
-    med = float(np.median(dist[:, 1]))
+    # Every point is both a query and a member of the tree, so its own zero
+    # distance is query index 0. Ask for k+1 and drop column 0 to get the k
+    # distances to *other* points.
+    k = min(args.knn_k, n - 1)
+    tree = cKDTree(pts)
+    dist, _ = tree.query(pts, k=k + 1, workers=-1)
+    dist = dist[:, 1:]
+    med = float(np.median(dist[:, 0]))
     isolated = dist[:, -1] > args.knn_dist * med
     print(f"  knn: median 1st-neighbour {med:.5f}, k={k}, "
           f"threshold {args.knn_dist * med:.5f}")

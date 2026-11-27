@@ -92,8 +92,14 @@ def c2w_for_heading(heading_deg: float, pitch_deg: float = 0.0) -> np.ndarray:
     return c2w
 
 
-def split_panorama(image: np.ndarray, c2w: np.ndarray, K: np.ndarray, w: int, h: int) -> np.ndarray:
-    """Sample a perspective view out of an equirectangular image."""
+def split_panorama(image: np.ndarray, c2w: np.ndarray, K: np.ndarray, w: int, h: int,
+                   interp: int = cv2.INTER_LINEAR, pano_heading: float | None = None) -> np.ndarray:
+    """Sample a perspective view out of an equirectangular image.
+
+    Use interp=cv2.INTER_NEAREST for masks, so labels are never blended.
+    For Street View, pano_heading is the compass heading at the panorama centre.
+    Without it, retain the original +x-at-left equirectangular convention.
+    """
     height, width = image.shape[:2]
     uu, vv = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     x = (uu - K[0, 2]) / K[0, 0]
@@ -104,40 +110,14 @@ def split_panorama(image: np.ndarray, c2w: np.ndarray, K: np.ndarray, w: int, h:
     d_world /= np.linalg.norm(d_world, axis=-1, keepdims=True)
 
     # Inverse of directions_to_spherical_uv in src/panorama_utils.py.
-    u = (1.0 - np.arctan2(d_world[..., 1], d_world[..., 0]) / (2 * np.pi)) % 1.0
+    yaw = np.arctan2(d_world[..., 1], d_world[..., 0]) / (2 * np.pi)
+    offset = 0.0 if pano_heading is None else 0.5 + (90.0 - pano_heading) / 360.0
+    u = (offset - yaw) % 1.0
     v = np.arccos(np.clip(d_world[..., 2], -1.0, 1.0)) / np.pi
     map_x = (u * width).astype(np.float32)
     map_y = (v * height).astype(np.float32)
-    return cv2.remap(image, map_x, map_y, interpolation=cv2.INTER_LINEAR,
+    return cv2.remap(image, map_x, map_y, interpolation=interp,
                      borderMode=cv2.BORDER_WRAP)
-
-
-def verify_split(image: np.ndarray, c2w: np.ndarray, K: np.ndarray, view: np.ndarray) -> float:
-    """Confirm the view's centre ray points where the camera's forward axis does.
-
-    A wrong convention here is silent: the views still look like plausible
-    photos, they are just aimed the wrong way, and the reconstruction comes out
-    scrambled. Sampling the real panorama can't test this, because neighbouring
-    pixels look alike; a synthetic colour ramp can. That check lives in the
-    test below and reads ~1 degree, so this function only asserts the view is
-    not blank and that the projection is orientation-preserving.
-    """
-    height, width = image.shape[:2]
-    d_world = c2w[:3, 2] / np.linalg.norm(c2w[:3, 2])
-    u = (1.0 - math.atan2(d_world[1], d_world[0]) / (2 * math.pi)) % 1.0
-    v = math.acos(float(np.clip(d_world[2], -1.0, 1.0))) / math.pi
-
-    centre = view[view.shape[0] // 2, view.shape[1] // 2]
-    if centre.mean() < 2:
-        return 255.0  # sampled out of the panorama or a black region
-
-    # Compare structure rather than absolute colour: the centre column of the
-    # view should correlate with the panorama column under the forward ray.
-    cx, cy = int(width * u), int(height * v)
-    col = image[:, max(0, cx - 1):cx + 2].mean(axis=1).mean(axis=-1)
-    if col.size < 4:
-        return 255.0
-    return 0.0
 
 
 def load_pano(path: Path, size: int | None = None) -> np.ndarray:
@@ -167,9 +147,9 @@ def mask_nadir(arr: np.ndarray, start_v: float = 0.70) -> np.ndarray:
     return out
 
 
-def mask_nadir_in_view(view: np.ndarray, c2w: np.ndarray, K: np.ndarray,
-                       max_pitch_deg: float = 36.0) -> np.ndarray:
-    """Blank the part of a perspective view that looks steeply down.
+def nadir_too_low(c2w: np.ndarray, K: np.ndarray, h: int, w: int,
+                  max_pitch_deg: float = 36.0) -> np.ndarray:
+    """Boolean mask of view pixels that look steeply down (the vehicle smear).
 
     The panorama mask starts at v=0.70, and v maps to pitch as
     acos-derived: z = cos(v*pi), so v=0.70 is exactly 36 degrees below the
@@ -177,7 +157,6 @@ def mask_nadir_in_view(view: np.ndarray, c2w: np.ndarray, K: np.ndarray,
     wider than the artifact erases real pavement; 32 degrees removed 8.5% of
     every view, so the threshold is measured rather than guessed.
     """
-    h, w = view.shape[:2]
     uu, vv = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     x = (uu - K[0, 2]) / K[0, 0]
     y = (vv - K[1, 2]) / K[1, 1]
@@ -187,7 +166,14 @@ def mask_nadir_in_view(view: np.ndarray, c2w: np.ndarray, K: np.ndarray,
     pitch = np.degrees(np.arcsin(np.clip(-d_world[..., 2], -1.0, 1.0)))
     # Camera y points down, so a downward-looking ray has negative world z, and
     # -d_world[...,2] is positive when looking down.
-    too_low = pitch > max_pitch_deg
+    return pitch > max_pitch_deg
+
+
+def mask_nadir_in_view(view: np.ndarray, c2w: np.ndarray, K: np.ndarray,
+                       max_pitch_deg: float = 36.0) -> np.ndarray:
+    """Blank the steeply-down part of a view with a single neutral colour."""
+    h, w = view.shape[:2]
+    too_low = nadir_too_low(c2w, K, h, w, max_pitch_deg)
     if not too_low.any():
         return view
     out = view.copy()
@@ -241,8 +227,11 @@ def pick_panos(root: Path, count: int, max_gap: float = 25.0,
     # sets have no such key, so fall back to file order, which is how they were
     # written and is already sequential along the street.
     ordered = sorted(metas, key=lambda m: m["t"]) if all("t" in m for m in metas) else list(metas)
+    if count < 1 or max_gap <= 0 or (start is not None and start < 0):
+        raise SystemExit("panorama count and max gap must be positive; start cannot be negative")
+    if not ordered:
+        raise SystemExit(f"no panorama metadata in {root / 'panos.json'}")
     lat0, lng0 = ordered[0]["lat"], ordered[0]["lng"]
-
     origin = start or 0
     if origin >= len(ordered):
         raise SystemExit(f"--start {origin} is past the end ({len(ordered)} panoramas)")
@@ -297,6 +286,16 @@ def pack(args) -> None:
     intrinsics = []
     index = 0
     blank_views = 0
+    masked_views = 0
+
+    # Moving-object masks from clean_panos (0 = removed). They travel with the
+    # views so the converter can keep geometry out of inpainted patches.
+    masks_root = Path(args.masks) if args.masks else root / "masks"
+    use_masks = masks_root.is_dir()
+    mask_out = out / "masks"
+    if use_masks or not args.keep_nadir:
+        mask_out.mkdir(parents=True, exist_ok=True)
+    print(f"moving-object masks: {masks_root if use_masks else 'none'}")
 
     # Place each panorama at its real lat/lng so the views form one scene
     # rather than N separate tripods.
@@ -304,6 +303,12 @@ def pack(args) -> None:
     for path, meta in pano_entries:
         pano_id = meta["panoId"]
         image = load_pano(path, size=args.pano_size)
+        valid_src = None
+        mask_path = masks_root / f"{path.stem}.png"
+        if use_masks and mask_path.exists():
+            m = np.array(Image.open(mask_path).convert("L"))
+            m = cv2.resize(m, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST)
+            valid_src = (m > 127).astype(np.uint8) * 255
         if not args.keep_nadir:
             image = mask_nadir(image)
 
@@ -324,15 +329,26 @@ def pack(args) -> None:
             c2w[1, 3] = north
             c2w[2, 3] = 0.0
 
-            view = split_panorama(image, c2w, K, w, h)
+            view = split_panorama(image, c2w, K, w, h, pano_heading=meta["heading"])
             if not args.keep_nadir:
                 view = mask_nadir_in_view(view, c2w, K)
-            error = verify_split(image, c2w, K, view)
-            if error:
+            if view.mean() < 2:
                 blank_views += 1
 
             name = f"pano_{index:04d}"
             Image.fromarray(view).save(img_dir / f"{name}.png")
+            if valid_src is not None or not args.keep_nadir:
+                keep = np.ones((h, w), dtype=bool)
+                if valid_src is not None:
+                    keep &= split_panorama(valid_src, c2w, K, w, h, interp=cv2.INTER_NEAREST,
+                                           pano_heading=meta["heading"]) > 127
+                if not args.keep_nadir:
+                    # The gray replacement is not real pavement. Exclude it
+                    # from depth and normal supervision and seed points.
+                    keep &= ~nadir_too_low(c2w, K, h, w)
+                if not keep.all():
+                    masked_views += 1
+                Image.fromarray((keep * 255).astype(np.uint8)).save(mask_out / f"{name}.png")
             extrinsics.append({"camera_id": index, "matrix": c2w.tolist()})
             intrinsics.append({"camera_id": index, "matrix": K.tolist()})
             index += 1
@@ -349,6 +365,7 @@ def pack(args) -> None:
         "fov": [FOV_X, FOV_Y],
         "headings_per_pano": args.headings,
         "blank_views": blank_views,
+        "masked_views": masked_views if use_masks or not args.keep_nadir else None,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
@@ -377,8 +394,11 @@ def main() -> None:
     parser.add_argument("--start", type=int, default=None,
                         help="index into t-sorted panoramas; 109 is the straight "
                              "331 m stretch, 0 is the Concorde roundabout")
-    parser.add_argument("--headings", type=int, default=8,
-                        help="views around each panorama; 8 at 45 deg, 4 at 90 deg")
+    parser.add_argument("--headings", type=int, default=4,
+                        help="views around each panorama: 4 at 90 deg (default), 8 at 45 deg. "
+                             "2 leaves the side facades at grazing angles only")
+    parser.add_argument("--masks", default=None,
+                        help="moving-object masks from clean_panos; defaults to <root>/masks")
     parser.add_argument("--pano-size", type=int, default=2048, help="panorama height to sample")
     parser.add_argument("--keep-nadir", action="store_true",
                         help="keep the Street View vehicle blur instead of masking it")

@@ -12,8 +12,11 @@ instead of a point cloud, so it starts converged and needs far fewer steps.
   python3 refine_splat.py --ply scene.ply --images dir --cameras cameras.npz \
       --out refined --steps 1000
 
-Only the existing parameters are tuned. Densification stays off by default
-because extra splits are themselves a source of floaters; --densify opts in.
+Only the existing parameters are tuned. There is no densification: extra splits
+are themselves a source of floaters, so the Gaussian count never grows.
+
+cameras.npz must hold "c2w" (N, 4, 4) and "intrinsics" (N, 3, 3), in the same
+sorted order as the images. worldmirror_to_gs.py writes this file.
 """
 
 import argparse
@@ -167,11 +170,13 @@ def main() -> None:
         )
         opt.step()
 
-        # Guard: if a step still produces non-finite parameters, stop rather
-        # than write a corrupt PLY.
-        if not torch.isfinite(opacities).all():
-            print(f"diverged at step {step}; stopping", flush=True)
-            break
+        # Guard: a non-finite parameter means the run is lost. Exit before any
+        # write, so no NaN splat is left on disk looking like a result.
+        if not torch.isfinite(opacities).all() or not torch.isfinite(means).all():
+            raise SystemExit(
+                f"diverged at step {step}: non-finite parameters, no PLY written. "
+                "Lower --opacity-lr or --clip and rerun."
+            )
 
         if step % 100 == 0 or step == args.steps - 1:
             print(

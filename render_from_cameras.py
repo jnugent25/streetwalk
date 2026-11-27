@@ -59,6 +59,8 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=8, help="how many cameras to render")
     ap.add_argument("--scale", type=float, default=1.0,
                     help="multiply camera translation; >1 pulls back for an overview")
+    ap.add_argument("--width", type=int, default=None, help="override render width")
+    ap.add_argument("--height", type=int, default=None, help="override render height")
     args = ap.parse_args()
 
     from gsplat import rasterization
@@ -90,7 +92,16 @@ def main() -> None:
             c2w[:3, 3] *= args.scale
         w2c = torch.linalg.inv(c2w)[None]
         K = torch.from_numpy(K_all[idx]).float().cuda()[None]
-        h, w = 768, 1328
+        # The intrinsics belong to a specific resolution. Render at that size,
+        # not at a fixed one, or the field of view is wrong. Take it from the
+        # camera file when it records it, otherwise from the principal point.
+        if args.width and args.height:
+            w, h = args.width, args.height
+        elif "width" in cams and "height" in cams:
+            w, h = int(cams["width"][idx]), int(cams["height"][idx])
+        else:
+            w = int(round(2 * K_all[idx][0, 2]))
+            h = int(round(2 * K_all[idx][1, 2]))
 
         with torch.no_grad():
             rgb, alpha, _ = rasterization(

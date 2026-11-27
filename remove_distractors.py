@@ -23,16 +23,26 @@ _MODEL = None
 _PROCESSOR = None
 
 
-def clean(image: Image.Image) -> tuple[Image.Image, Image.Image]:
-    wrapped, pad = _wrap(image.convert("RGB"), image.width // 20)
+def dynamic_validity_mask(image: Image.Image) -> Image.Image:
+    """Return 0 for detected dynamic objects and 255 for usable pixels.
+
+    Produces a mask without changing or inpainting the source photograph.
+    """
+    image = image.convert("RGB")
+    wrapped, pad = _wrap(image, image.width // 20)
     small, scale = _fit(wrapped, 2048)
     mask = _segment(small)
     if scale != 1:
         mask = mask.resize(wrapped.size, Image.Resampling.NEAREST)
-    mask = mask.filter(ImageFilter.MaxFilter(9))
-    mask = _unwrap(mask, pad)
-    filled = _inpaint(image.convert("RGB"), mask)
-    return filled, Image.eval(mask, lambda value: 0 if value else 255)
+    mask = _unwrap(mask.filter(ImageFilter.MaxFilter(9)), pad)
+    return Image.eval(mask, lambda value: 0 if value else 255)
+
+
+def clean(image: Image.Image) -> tuple[Image.Image, Image.Image]:
+    image = image.convert("RGB")
+    valid = dynamic_validity_mask(image)
+    remove = Image.eval(valid, lambda value: 255 if value == 0 else 0)
+    return _inpaint(image, remove), valid
 
 
 def _segment(image: Image.Image) -> Image.Image:

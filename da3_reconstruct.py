@@ -1,27 +1,10 @@
-"""Reconstruct a panorama corridor with DA3 and write stage-5 training data.
+"""Experimental panoramic-DA3 adapter for the Gaussian-splat trainer.
 
-This replaces the WorldMirror path. DA3 (`panoramic-da3`) is panoramic-native:
-it slices each panorama into overlapping perspective views itself, runs
-Depth Anything 3 jointly over the whole batch, and returns world-space point
-clouds plus a consensus pose per panorama. That removes two things we had to
-hand-write before — the equirectangular split and the camera-to-world maths —
-and its depth-only head has no dense output layer, which is what OOM'd on
-192 views.
-
-  python3 da3_reconstruct.py --panos /tmp/t24 --out /tmp/da3 --step 30
-
-Writes:
-  <out>/points.ply        merged world-space cloud
-  <out>/cameras.json      one entry per view, in stage 5's layout
-  <out>/images/           the perspective slices
-  <out>/report.json       kept/dropped views and pose spread per panorama
-
-The camera poses are the part that must be exact: stage 5 inverts a
-world-to-camera itself, so a transposed convention produces a mirrored scene
-that still trains and still renders. `verify_poses` checks the geometry against
-DA3's own backprojection instead of trusting it.
+Runs panoramic-da3 on a small panorama set and exports its consensus cameras,
+processed RGB images, depth maps and wedge-filtered point cloud. It does not
+supply normals, sky geometry, or dynamic-object masks; train with depth loss
+only. Output is unvalidated until an actual DA3 inference and training run.
 """
-
 import argparse
 import json
 from pathlib import Path
@@ -29,157 +12,136 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-
-def load_panoramas(root: Path, limit: int | None) -> dict:
-    """{filename stem: BGR array}, as panoramic_da3's Loader expects."""
-    files = sorted(root.glob("*.jpg")) or sorted(root.glob("*.png"))
-    if not files:
-        raise SystemExit(f"no panoramas under {root}")
-    if limit:
-        files = files[:limit]
-    return {p.stem: np.array(Image.open(p).convert("RGB"))[:, :, ::-1].copy() for p in files}
+from geometry import write_points_ply
+from worldmirror_to_gs import save_depth_16bit, sanity_check
 
 
-def c2w_from_center_rotation(center: np.ndarray, rotation: np.ndarray) -> np.ndarray:
-    """Compose a pano pose and a view rotation into a 4x4 camera-to-world.
-
-    `pano_poses` gives a centre and a rotation for the panorama; a View's
-    `rotation()` maps a camera ray into its panorama's frame. Multiplying them
-    puts the view in world space. Both are rotation-only, so the translation is
-    the panorama centre.
-    """
-    c2w = np.eye(4, dtype=np.float64)
-    c2w[:3, :3] = rotation
-    c2w[:3, 3] = center
-    return c2w
+def panorama_paths(root: Path, limit: int = 0) -> list[str]:
+    if limit < 0:
+        raise ValueError('limit must be nonnegative')
+    paths = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'))
+    if not paths:
+        raise ValueError(f'no panoramas under {root}')
+    return [str(p) for p in (paths[:limit] if limit else paths)]
 
 
-def intrinsics_from_view(view) -> np.ndarray:
-    """Pinhole K from the view's own focal length and size."""
-    f = float(view.focal_px)
-    return np.array(
-        [[f, 0.0, view.width / 2.0],
-         [0.0, f, view.height / 2.0],
-         [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
+def as_w2c(matrix):
+    pose = np.asarray(matrix, dtype=np.float64)
+    if pose.shape == (3, 4):
+        pose = np.vstack([pose, [0, 0, 0, 1]])
+    if pose.shape != (4, 4) or not np.isfinite(pose).all() or not np.allclose(pose[3], [0,0,0,1], atol=1e-5):
+        raise ValueError('invalid world-to-camera pose')
+    return pose
 
 
-def verify_poses(cloud: np.ndarray, c2w_list: list[np.ndarray], K_list: list[np.ndarray]) -> float:
-    """Project the cloud through the cameras and confirm it lands in frame.
-
-    A point cloud built by backprojecting depth should sit in front of the
-    cameras that produced it. If world-to-camera is transposed or the rotation
-    is inverted, the cloud projects behind the camera or off to one side, which
-    is invisible in a render until it looks wrong. Return the share of sampled
-    points that land inside the image with positive depth.
-    """
-    if not len(c2w_list) or cloud.size == 0:
-        return 0.0
-    sample = cloud[np.random.default_rng(0).choice(len(cloud), min(2000, len(cloud)), replace=False)]
-    inside = 0
-    total = 0
-    for c2w, K in zip(c2w_list, K_list):
-        w2c = np.linalg.inv(c2w)
-        cam = (w2c[:3, :3] @ sample.T).T + w2c[:3, 3]
-        front = cam[:, 2] > 0
-        if not front.any():
-            continue
-        uv = (K @ cam[front].T).T
-        u = uv[:, 0] / uv[:, 2]
-        v = uv[:, 1] / uv[:, 2]
-        inside += int(((u >= 0) & (u < 2 * K[0, 2]) & (v >= 0) & (v < 2 * K[1, 2])).sum())
-        total += int(front.sum())
-    return inside / total if total else 0.0
+def confidence_keep(confidence, percentile=40., floor=1.05):
+    """Match panoramic-da3's confidence rule; do not treat it as calibrated."""
+    confidence = np.asarray(confidence)
+    if not 0 <= percentile <= 100 or not np.isfinite(confidence).all():
+        raise ValueError('invalid confidence values or percentile')
+    lower, upper = np.percentile(confidence, [percentile, 90])
+    return confidence >= min(max(floor, lower), upper)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--panos", required=True, help="directory of panoramas")
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--model", default="depth-anything/DA3NESTED-GIANT-LARGE-1.1")
-    parser.add_argument("--step", type=int, default=30, help="yaw degrees between views")
-    parser.add_argument("--hfov", type=float, default=90.0)
-    parser.add_argument("--limit", type=int, default=0, help="only the first N panoramas")
-    parser.add_argument("--save-slices", action="store_true",
-                        help="write the perspective slices as PNGs (needed for training)")
-    args = parser.parse_args()
+def export_training_data(result, clouds, out: Path, min_keep_ratio=.6):
+    """Write matched prediction tensors and validate snapped camera conventions."""
+    views = result.views
+    pred = result.prediction
+    if pred is None or not views:
+        raise ValueError('DA3 retained no views')
+    n = len(views)
+    arrays = [pred.depth, pred.extrinsics, pred.intrinsics, pred.processed_images]
+    if any(a is None or len(a) != n for a in arrays):
+        raise ValueError('DA3 prediction arrays must match retained view order')
+    conf = getattr(pred, 'conf', None)
+    if conf is not None and len(conf) != n:
+        raise ValueError('DA3 confidence count must match retained views')
+    if not 0 <= min_keep_ratio <= 1:
+        raise ValueError('min_keep_ratio must be between 0 and 1')
+    counts = result.pano_keep_counts or {}
+    if not counts:
+        raise ValueError('DA3 did not report panorama keep counts')
+    for pano, (kept, total) in counts.items():
+        if total <= 0 or kept / total < min_keep_ratio:
+            raise ValueError(f'panorama {pano}: retained {kept}/{total} views; inspect pose consensus')
+    if not clouds:
+        raise ValueError('DA3 produced no point clouds')
 
-    from panoramic_da3 import Loader, PointCloud, Saver, Settings, panoramic_da3
-
-    root = Path(args.panos)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-
-    images = load_panoramas(root, args.limit or None)
-    print(f"{len(images)} panoramas")
-
-    panoramas = Loader(list(images.values()))
-    # keep pano ids aligned with the images we loaded, in the same order
-    ids = list(images.keys())
-    if len(panoramas) == len(ids):
-        panoramas = {ids[i]: p for i, p in enumerate(panoramas.values())}
-
-    settings = Settings(da3_model=args.model, step_degrees=args.step, hfov=args.hfov)
-    point_clouds, result = panoramic_da3(panoramas, settings)
-    cloud = PointCloud.merge(point_clouds.values())
-    print(f"points: {len(cloud.points):,}")
-
-    Saver(cloud.points, str(out / "points.ply"), colors=cloud.colours)
-
-    # --- cameras: one entry per surviving view -------------------------------
-    img_dir = out / "images"
-    img_dir.mkdir(exist_ok=True)
+    poses, intrinsics, dimensions, depth_maps, images = [], [], [], [], []
+    for i, view in enumerate(views):
+        depth = np.asarray(pred.depth[i], dtype=np.float32)
+        rgb = np.asarray(pred.processed_images[i])
+        pose = as_w2c(pred.extrinsics[i])
+        k = np.asarray(pred.intrinsics[i], dtype=np.float64)
+        if depth.ndim != 2 or not depth.size or rgb.shape != (*depth.shape, 3) or rgb.dtype != np.uint8:
+            raise ValueError(f'view {i}: processed RGB and depth dimensions/types do not match')
+        if k.shape != (3,3) or not np.isfinite(k).all() or k[0,0] <= 0 or k[1,1] <= 0:
+            raise ValueError(f'view {i}: invalid intrinsics')
+        pano = result.pano_poses.get(view.pano_id)
+        if pano is None:
+            raise ValueError(f'view {i}: missing panorama consensus pose')
+        # Upstream gives a WORLD-TO-PANORAMA rotation. Its snapped w2c is
+        # view.rotation().T @ pano_rotation, not pano_rotation @ view.rotation().
+        expected_r = np.asarray(view.rotation()).T @ np.asarray(pano['rotation'])
+        expected_t = -expected_r @ np.asarray(pano['center']).reshape(3)
+        if not np.allclose(pose[:3,:3], expected_r, atol=1e-4) or not np.allclose(pose[:3,3], expected_t, atol=1e-4):
+            raise ValueError(f'view {i}: prediction camera does not match panorama consensus')
+        good = np.isfinite(depth) & (depth > 0) & (depth < 65000)
+        if conf is not None:
+            if np.asarray(conf[i]).shape != depth.shape:
+                raise ValueError(f'view {i}: confidence dimensions do not match depth')
+            good &= confidence_keep(conf[i])
+        if not good.any():
+            raise ValueError(f'view {i}: no valid confident depth pixels')
+        poses.append(pose); intrinsics.append(k); dimensions.append((depth.shape[1],depth.shape[0]))
+        depth_maps.append(np.where(good,depth,0)); images.append(rgb)
+    sanity_check(poses)
+    pts = np.concatenate([np.asarray(c.points) for c in clouds.values()])
+    cols = np.concatenate([np.asarray(c.colours) for c in clouds.values()])
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape != cols.shape or not len(pts) or not np.isfinite(pts).all() or not np.isfinite(cols).all() or (cols < 0).any() or (cols > 1).any():
+        raise ValueError('point clouds must have finite XYZ and RGB colors in [0,1]')
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f'output directory must be empty: {out}')
+    (out/'images').mkdir(parents=True,exist_ok=True)
+    (out/'depths').mkdir(exist_ok=True)
+    (out/'rgb_masks').mkdir(exist_ok=True)
     cameras = {}
-    c2ws, Ks = [], []
-    for index, view in enumerate(result.views):
-        pose = result.pano_poses.get(view.pano_id)
-        if pose is None:
-            continue
-        center = np.asarray(pose["center"], dtype=np.float64).reshape(3)
-        rot = np.asarray(pose["rotation"], dtype=np.float64).reshape(3, 3)
-        # View.rotation() maps a camera ray into the panorama frame, so the
-        # view's world rotation is pano_rotation @ view_rotation.
-        c2w = c2w_from_center_rotation(center, rot @ view.rotation())
-        K = intrinsics_from_view(view)
-        name = f"{len(cameras):04d}"
-        if args.save_slices:
-            Image.fromarray(view.image[:, :, ::-1]).save(img_dir / f"{name}.png")
-        cameras[name] = {
-            "extrinsic": np.linalg.inv(c2w).tolist(),
-            "intrinsic": K.tolist(),
-            "width": int(view.width),
-            "height": int(view.height),
-        }
-        c2ws.append(c2w)
-        Ks.append(K)
-
-    (out / "cameras.json").write_text(json.dumps(cameras, indent=2))
-    print(f"cameras: {len(cameras)}")
-
-    share = verify_poses(cloud.points, c2ws, Ks)
-    print(f"points landing inside a camera frustum: {share:.1%}")
-
-    report = {
-        "panoramas": len(images),
-        "points": int(len(cloud.points)),
-        "views": len(cameras),
-        "frustum_share": round(share, 4),
-        "keep_counts": {str(k): list(v) for k, v in (result.pano_keep_counts or {}).items()},
-    }
-    (out / "report.json").write_text(json.dumps(report, indent=2))
-
-    # A correctly composed pose set keeps most of the cloud in front of the
-    # cameras. This is a coarse gate: it catches a transposed rotation, which
-    # would otherwise only show up as a mirrored scene after training.
-    if share < 0.5:
-        raise SystemExit(
-            f"only {share:.1%} of points project inside a camera; the pose "
-            "composition is probably wrong"
-        )
-    print("RECONSTRUCT_OK")
+    for i, (pose,k,size,depth,rgb) in enumerate(zip(poses,intrinsics,dimensions,depth_maps,images)):
+        name=f'{i:04d}'
+        Image.fromarray(rgb).save(out/'images'/f'{name}.png')
+        Image.fromarray(np.full(depth.shape,255,dtype=np.uint8)).save(out/'rgb_masks'/f'{name}.png')
+        save_depth_16bit(depth,out/'depths'/f'{name}.png')
+        cameras[name]={'extrinsic':pose.tolist(),'intrinsic':k.tolist(),'width':size[0],'height':size[1]}
+    (out/'cameras.json').write_text(json.dumps(cameras,indent=2)+'\n')
+    np.savez(out/'cameras.npz', c2w=np.stack([np.linalg.inv(p) for p in poses]),intrinsics=np.stack(intrinsics),
+             width=np.array([x[0] for x in dimensions]),height=np.array([x[1] for x in dimensions]))
+    write_points_ply(out/'points.ply',pts,np.clip(np.rint(cols*255),0,255).astype(np.uint8))
+    report={'panoramas':len(counts),'views':n,'points':len(pts),'keep_counts':{str(k):list(v) for k,v in counts.items()},
+            'limitations':['No sky or moving-object masks', 'No predicted normals', 'No real-inference or training validation']}
+    (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+    return report
 
 
-if __name__ == "__main__":
-    main()
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--panos',required=True,help='directory containing panorama images')
+    parser.add_argument('--out',required=True,help='new empty output directory')
+    parser.add_argument('--model',default='depth-anything/DA3NESTED-GIANT-LARGE-1.1')
+    parser.add_argument('--step',type=int,default=30)
+    parser.add_argument('--hfov',type=float,default=90.)
+    parser.add_argument('--limit',type=int,default=2,help='first N panoramas; 0 uses all')
+    parser.add_argument('--min-keep-ratio',type=float,default=.6)
+    args=parser.parse_args()
+    if args.step < 1 or args.step > 360 or not 0 < args.hfov < 180:
+        raise ValueError('step and field of view out of range')
+    from panoramic_da3 import Loader, Settings, panoramic_da3
+    paths=panorama_paths(Path(args.panos),args.limit)
+    print(f'Running panoramic DA3 on {len(paths)} panoramas',flush=True)
+    panoramas=Loader(paths)
+    settings=Settings(da3_model=args.model,step_degrees=args.step,hfov=args.hfov)
+    clouds,result=panoramic_da3(panoramas,settings)
+    report=export_training_data(result,clouds,Path(args.out),args.min_keep_ratio)
+    print(json.dumps(report,indent=2))
+
+
+if __name__=='__main__':main()

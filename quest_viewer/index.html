@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Garden trail — Quest preview</title>
+  <style>
+    body{margin:0;background:#16191f;color:#fff;font:14px system-ui} canvas{display:block}
+    #panel{position:absolute;top:12px;left:12px;background:#101318e8;border-radius:9px;padding:12px 14px;z-index:2;max-width:380px;line-height:1.5}
+    #state{color:#aee7c4} #hint{color:#dcdcdc} button{background:#344658;color:white;border:1px solid #8194a8;border-radius:5px;padding:5px 9px;margin:6px 4px 0 0;cursor:pointer}
+  </style>
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.181.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.181.0/examples/jsm/","@sparkjsdev/spark":"https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js"}}</script>
+</head>
+<body>
+  <div id="panel">
+    <b>Garden trail — Quest preview</b><div id="state">Loading streamed scene…</div>
+    <div id="hint">WASD and mouse on desktop. In VR, use the controller sticks to move.</div>
+    <div>Camera position and scene scale are approximate.</div>
+    <div id="camera-buttons"></div>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import {SparkRenderer, SparkXr, SparkControls, SplatMesh} from '@sparkjsdev/spark';
+    const state=document.querySelector('#state'), hint=document.querySelector('#hint');
+    try {
+      const response=await fetch('./scene.json');
+      if(!response.ok)throw new Error('Could not load scene metadata');
+      const data=await response.json();
+      const renderer=new THREE.WebGLRenderer({antialias:false});
+      renderer.setPixelRatio(Math.min(devicePixelRatio,1));
+      renderer.setSize(innerWidth,innerHeight);document.body.appendChild(renderer.domElement);
+      const scene=new THREE.Scene();scene.background=new THREE.Color(0x181b20);
+      const camera=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,.05,500);
+      const localFrame=new THREE.Group();scene.add(localFrame);localFrame.add(camera);
+      const spark=new SparkRenderer({renderer, maxStdDev:Math.sqrt(5), lodSplatCount:500000, maxPagedSplats:2097152});
+      scene.add(spark);
+      const controls=new SparkControls({renderer,canvas:renderer.domElement});
+      controls.fpsMovement.xr=renderer.xr;controls.fpsMovement.moveSpeed=1.2;
+      let inXr=false;
+      function positionAt(i){
+        const c=data.cameras[i],p=c.position,d=c.forward;
+        localFrame.position.set(p[0],p[1]-(inXr?1.6:0),p[2]);
+        localFrame.rotation.set(0,Math.atan2(-d[0],-d[2]),0);
+        camera.position.set(0,0,0);camera.rotation.set(0,0,0);
+      }
+      data.cameras.forEach((_,i)=>{const b=document.createElement('button');b.textContent='Camera '+(i+1);b.onclick=()=>positionAt(i);document.querySelector('#camera-buttons').appendChild(b)});
+      positionAt(Math.min(3,data.cameras.length-1));
+      new SparkXr({renderer,referenceSpaceType:'local-floor',frameBufferScaleFactor:.8,
+        onReady:supported=>{if(!supported)hint.textContent='For immersive VR, open this page on a Quest using HTTPS or headset localhost.';},
+        onEnterXr:()=>{inXr=true;localFrame.position.y-=1.6;},
+        onExitXr:()=>{inXr=false;localFrame.position.y+=1.6;}});
+      const mesh=new SplatMesh({url:'./gaussians-lod.rad',paged:true});
+      mesh.scale.setScalar(data.scale);mesh.quaternion.set(1,0,0,0);scene.add(mesh);
+      await mesh.initialized;
+      state.textContent='Streaming scene · 8 panoramas';
+      window.addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+      renderer.setAnimationLoop(()=>{controls.update(localFrame);renderer.render(scene,camera)});
+    } catch(error) {state.textContent='Preview error: '+error.message;console.error(error)}
+  </script>
+</body>
+</html>

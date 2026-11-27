@@ -6,20 +6,25 @@ Stage 5 (`world_gs_trainer`) reads a directory with:
   depths/<name>.png       16-bit, depth stored as float16 reinterpreted as uint16
   normals/<name>.png      RGB, (n + 1) / 2
   cameras.json            {name: {"extrinsic": 4x4 w2c, "intrinsic": 3x3}}
+  points.ply              seed points for the Gaussians
 
-WorldMirror writes something close but not identical:
+and the refine / render tools read cameras.npz (camera-to-world poses).
 
-  depth/depth_0000.npy    real float depths (the PNG beside it is 8-bit and
-                          normalised, so it cannot be used for training)
-  normal/normal_0000.png  already (n + 1) / 2, same as stage 5 wants
-  camera_params.json      {"num_cameras", "extrinsics": [{"camera_id",
-                          "matrix"}], "intrinsics": [...]} in camera-to-world
+WorldMirror writes depth/depth_XXXX.npy (real float depths), normal/ and
+camera_params.json (camera-to-world). It does not write the input images.
 
-The two differences that matter: depth encoding, and c2w vs the w2c that stage
-5 inverts itself. Getting the second one wrong mirrors the scene, which still
-trains and still renders, so it is checked rather than assumed.
+Three things are applied on the way through:
 
-  python3 worldmirror_to_gs.py --src /tmp/probe/out --dst /tmp/gs_data
+  * moving-object masks (clean_panos output, 0 = removed): depth is zeroed
+    there, so no geometry is built from an inpainted patch;
+  * WorldMirror sky masks (255 = sky): sky depth is excluded from seed geometry;
+  * depth-edge filtering: flying pixels at object boundaries are dropped;
+  * depths above what a float16 PNG can hold are treated as invalid, not inf.
+
+Points are rebuilt from the masked depth rather than copied from WorldMirror's
+points.ply, so the seed cloud and the depth maps agree.
+
+  python3 worldmirror_to_gs.py --src /tmp/probe/out --images /tmp/probe/images --dst /tmp/gs_data
 """
 
 import argparse
@@ -30,10 +35,23 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from geometry import (
+    MAX_FLOAT16,
+    depth_edge_mask,
+    load_rgb,
+    resize_nearest,
+    valid_depth,
+    view_points,
+    write_points_ply,
+)
+
+IMAGE_EXTS = ("*.png", "*.jpg", "*.jpeg", "*.webp")
+
 
 def load_cameras(src: Path) -> tuple[dict, dict]:
     """Read camera_params.json into {index: c2w} and {index: K}."""
-    data = json.loads((src / "camera_params.json").read_text())
+    path = src if src.is_file() else src / "camera_params.json"
+    data = json.loads(path.read_text())
     c2w, K = {}, {}
     for entry in data["extrinsics"]:
         c2w[int(entry["camera_id"])] = np.array(entry["matrix"], dtype=np.float64)
@@ -41,6 +59,15 @@ def load_cameras(src: Path) -> tuple[dict, dict]:
         K[int(entry["camera_id"])] = np.array(entry["matrix"], dtype=np.float64)
     if not c2w:
         raise SystemExit("camera_params.json has no extrinsics")
+    if c2w.keys() != K.keys():
+        raise SystemExit("camera extrinsics and intrinsics do not have matching IDs")
+    for index in c2w:
+        pose, intr = c2w[index], K[index]
+        if (pose.shape != (4, 4) or intr.shape != (3, 3)
+                or not np.isfinite(pose).all() or not np.isfinite(intr).all()
+                or not np.allclose(pose[3], [0, 0, 0, 1], atol=1e-5)
+                or intr[0, 0] <= 0 or intr[1, 1] <= 0):
+            raise SystemExit(f"camera {index}: invalid pose or intrinsics")
     return c2w, K
 
 
@@ -55,12 +82,7 @@ def invert_to_w2c(c2w: np.ndarray) -> np.ndarray:
 
 
 def sanity_check(w2c_list: list[np.ndarray]) -> None:
-    """Catch a transposed or mirrored convention before it costs a GPU run.
-
-    Two properties hold for any correct w2c set: the rotation is orthonormal
-    with determinant +1, and cameras looking at a shared scene keep a
-    consistent handedness. A silent transpose usually flips one of these.
-    """
+    """Catch a transposed or mirrored convention before it costs a GPU run."""
     if not w2c_list:
         raise SystemExit("no cameras")
     for i, w2c in enumerate(w2c_list):
@@ -77,11 +99,12 @@ def save_depth_16bit(depth: np.ndarray, path: Path) -> None:
     """Store float depth the way HY-World's loader expects.
 
     `load_16bit_png_depth` reads uint16 and reinterprets the bits as float16,
-    so the PNG must hold float16 values viewed as uint16. Writing a normalised
-    8-bit ramp here would produce plausible-looking but wrong geometry.
+    so the PNG must hold float16 values viewed as uint16. Values float16 cannot
+    represent are zeroed beforehand, so they read back as invalid rather than inf.
     """
     depth = np.nan_to_num(depth.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    bits = np.clip(depth, 0, None).astype(np.float16).view(np.uint16)
+    depth = np.where((depth > 0) & (depth < MAX_FLOAT16), depth, 0.0)
+    bits = depth.astype(np.float16).view(np.uint16)
     Image.fromarray(bits).save(path)
 
 
@@ -98,106 +121,204 @@ def verify_depth_roundtrip(depth: np.ndarray, path: Path) -> float:
     return float(np.abs(reloaded[mask] - original[mask]).max() / max(original[mask].max(), 1e-6))
 
 
+def find_images(images_src: Path) -> list[Path]:
+    """Images in one extension group only, so a mixed folder cannot shuffle order."""
+    for pattern in IMAGE_EXTS:
+        found = sorted(images_src.glob(pattern))
+        if found:
+            return found
+    return []
+
+
 def convert(args) -> None:
     src = Path(args.src)
     dst = Path(args.dst)
-    (dst / "images").mkdir(parents=True, exist_ok=True)
-    (dst / "depths").mkdir(parents=True, exist_ok=True)
-    (dst / "normals").mkdir(parents=True, exist_ok=True)
+    for sub in ("images", "depths", "normals", "rgb_masks"):
+        (dst / sub).mkdir(parents=True, exist_ok=True)
 
     # WorldMirror writes into a timestamped subdir unless --strict_output_path
     # was used; accept either.
     if not (src / "camera_params.json").exists():
-        candidates = sorted(p for p in src.rglob("camera_params.json"))
+        candidates = sorted(src.rglob("camera_params.json"))
         if not candidates:
             raise SystemExit(f"no camera_params.json under {src}")
         src = candidates[0].parent
         print(f"using {src}")
 
-    # WorldMirror saves depth, normals, cameras and points but NOT the input
-    # images, so they have to come from the directory that was fed to it.
     images_src = Path(args.images) if args.images else src / "images"
     if not images_src.is_dir():
         raise SystemExit(
             f"no images at {images_src}; pass --images pointing at the folder "
             "given to worldrecon.pipeline (e.g. /tmp/probe/images)"
         )
-    image_files = sorted(
-        p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp")
-        for p in images_src.glob(ext)
-    )
+    image_files = find_images(images_src)
     if not image_files:
         raise SystemExit(f"no images found in {images_src}")
 
+    masks_dir = Path(args.masks) if args.masks else images_src.parent / "masks"
+    use_masks = masks_dir.is_dir()
+    print(f"masks: {masks_dir if use_masks else 'none'}")
+    sky_masks_dir = src / "sky_mask"
+    use_sky_masks = sky_masks_dir.is_dir()
+    print(f"sky masks: {sky_masks_dir if use_sky_masks else 'none'}")
+
     c2w, K = load_cameras(src)
+    override = getattr(args, "camera_override", None)
+    if override:
+        if getattr(args, "prior_cameras", None):
+            raise SystemExit("camera override already contains intrinsics; do not combine with prior cameras")
+        override_c2w, override_k = load_cameras(Path(override))
+        if set(override_c2w) != set(c2w):
+            raise SystemExit("camera override IDs do not match reconstructed cameras")
+        c2w, K = override_c2w, override_k
+        print(f"using experimental camera override: {override}")
     order = sorted(c2w)
+    if order != list(range(len(order))):
+        raise SystemExit("reconstructed camera IDs must be consecutive from zero; depth files use view order")
     if len(image_files) != len(order):
         raise SystemExit(
             f"{len(image_files)} images but {len(order)} cameras; "
             "the depth files are indexed by view order, so these must match"
         )
+    # The splitter's names encode view indices. A stale or missing view can
+    # otherwise silently attach an image to a different camera/depth map.
+    if any(path.stem.startswith("pano_") for path in image_files):
+        expected = [f"pano_{i:04d}" for i in order]
+        if [path.stem for path in image_files] != expected:
+            raise SystemExit("panorama image filenames do not match camera/depth order")
+    prior_K = None
+    if getattr(args, "prior_cameras", None):
+        _, prior_K = load_cameras(Path(args.prior_cameras))
+        if set(prior_K) != set(order):
+            raise SystemExit("prior camera IDs do not match reconstructed cameras")
 
     cameras = {}
-    w2cs = []
+    w2cs, c2ws, Ks, sizes = [], [], [], []
     worst = 0.0
+    points_pts, points_cols = [], []
+    dropped = {"mask": 0, "sky": 0, "edge": 0, "range": 0}
+    wedge_headings = getattr(args, "seed_wedge_headings", 0)
+    if wedge_headings < 0 or (wedge_headings and len(order) % wedge_headings):
+        raise SystemExit("seed-wedge-headings must be zero or divide the number of views")
+
     for position, index in enumerate(order):
         name = f"{index:04d}"
         depth_npy = src / "depth" / f"depth_{index:04d}.npy"
         normal_png = src / "normal" / f"normal_{index:04d}.png"
-        # Depth and normals are written per view index; the images are the
-        # input order, which is the same thing because prepare_input sorts.
-        image_src = image_files[position]
+        if not depth_npy.exists():
+            raise SystemExit(f"view {index}: no depth at {depth_npy}")
 
-        # Depth and normals are written at the model's target_size (448 wide,
-        # centre-cropped), while the input images are at capture resolution.
-        # They must be pixel-aligned or training dies with a width mismatch, and
-        # the intrinsics are already expressed in the depth resolution, so the
-        # image is the thing to resize.
-        image = Image.open(image_src).convert("RGB")
-        if depth_npy.exists():
-            target_h, target_w = np.load(depth_npy).shape[:2]
-            if image.size != (target_w, target_h):
-                image = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
-        image.save(dst / "images" / f"{name}.png")
+        depth = np.load(depth_npy)
+        if depth.ndim == 3:
+            depth = depth[..., 0]
+        if depth.ndim != 2 or not depth.size:
+            raise SystemExit(f"view {index}: invalid depth shape {depth.shape}")
+        depth = depth.astype(np.float64)
+        rgb_keep = np.ones(depth.shape, dtype=bool)
 
-        if depth_npy.exists():
-            depth = np.load(depth_npy)
-            if depth.ndim == 3:
-                depth = depth[..., 0]
-            save_depth_16bit(depth, dst / "depths" / f"{name}.png")
-            worst = max(worst, verify_depth_roundtrip(depth, dst / "depths" / f"{name}.png"))
-        else:
-            print(f"warning: no depth for view {index}")
+        if prior_K is not None:
+            # WorldMirror preprocesses these views by resizing to the output
+            # depth dimensions. Its camera head predicts a different focal
+            # length, but the perspective split's input intrinsics are known.
+            with Image.open(image_files[position]) as original:
+                width, height = original.size
+            K[index] = prior_K[index].copy()
+            K[index][0, :] *= depth.shape[1] / width
+            K[index][1, :] *= depth.shape[0] / height
 
-        if normal_png.exists():
-            shutil.copy(normal_png, dst / "normals" / f"{name}.png")
+        # Validity: finite and in range, minus flying pixels, minus moving objects.
+        ok = valid_depth(depth)
+        dropped["range"] += int((~ok).sum())
+        edge_ok = depth_edge_mask(depth, rel=args.edge_rel)
+        dropped["edge"] += int((ok & ~edge_ok).sum())
+        ok &= edge_ok
+        if use_masks:
+            mask_path = masks_dir / image_files[position].name
+            if not mask_path.is_file():
+                raise SystemExit(f"view {index}: missing keep mask {mask_path}")
+            keep = np.array(Image.open(mask_path).convert("L")) > 127
+            keep = resize_nearest(keep, depth.shape)
+            rgb_keep &= keep
+            dropped["mask"] += int((ok & ~keep).sum())
+            ok &= keep
+        if use_sky_masks:
+            sky_path = sky_masks_dir / f"sky_mask_{index:04d}.png"
+            if not sky_path.is_file():
+                raise SystemExit(f"view {index}: missing sky mask {sky_path}")
+            sky = np.array(Image.open(sky_path).convert("L")) > 127
+            sky = resize_nearest(sky, depth.shape)
+            dropped["sky"] += int((ok & sky).sum())
+            ok &= ~sky
+        depth_out = np.where(ok, depth, 0.0)
+
+        # Depth is written at the model's resolution, so the image is the thing
+        # to resize: they must be pixel-aligned or training dies on width.
+        image = load_rgb(image_files[position], depth.shape)
+        Image.fromarray(image).save(dst / "images" / f"{name}.png")
+        # Unlike depth validity, this mask excludes only artificial pixels;
+        # sky remains valid RGB supervision even though it has no depth.
+        Image.fromarray((rgb_keep * 255).astype(np.uint8)).save(dst / "rgb_masks" / f"{name}.png")
+        save_depth_16bit(depth_out, dst / "depths" / f"{name}.png")
+        worst = max(worst, verify_depth_roundtrip(depth_out, dst / "depths" / f"{name}.png"))
+
+        if not normal_png.exists():
+            raise SystemExit(f"view {index}: no normal map at {normal_png}")
+        with Image.open(normal_png) as normal:
+            if normal.size != (depth.shape[1], depth.shape[0]):
+                raise SystemExit(f"view {index}: normal dimensions do not match depth")
+            normal_rgb = np.array(normal.convert("RGB"))
+        # The trainer's normal-loss mask is derived from normal magnitude,
+        # not from the saved depth validity. Neutral RGB decodes near zero and
+        # excludes sky, removed objects and rejected depth edges from that loss.
+        normal_rgb[~ok] = 128
+        Image.fromarray(normal_rgb).save(dst / "normals" / f"{name}.png")
 
         w2c = invert_to_w2c(c2w[index])
         w2cs.append(w2c)
+        c2ws.append(c2w[index])
+        Ks.append(K[index])
+        sizes.append((depth.shape[1], depth.shape[0]))
         cameras[name] = {
             "extrinsic": w2c.tolist(),
             "intrinsic": K[index].tolist(),
-            "width": int(Image.open(dst / "images" / f"{name}.png").size[0]),
-            "height": int(Image.open(dst / "images" / f"{name}.png").size[1]),
+            "width": int(depth.shape[1]),
+            "height": int(depth.shape[0]),
         }
+
+        if not args.keep_worldmirror_points:
+            seed_valid = ok
+            if wedge_headings:
+                # Experimental: select the closest heading's horizontal wedge
+                # only for seeding. Keep all RGB, depth and normal supervision.
+                yaw = np.arctan((np.arange(depth.shape[1]) - K[index][0, 2]) / K[index][0, 0])
+                seed_valid = ok & (np.abs(yaw)[None, :] < np.pi / wedge_headings)
+            pts, cols = view_points(depth_out, c2w[index], K[index], rgb=image,
+                                    valid=seed_valid, stride=args.stride)
+            points_pts.append(pts)
+            points_cols.append(cols)
 
     sanity_check(w2cs)
     (dst / "cameras.json").write_text(json.dumps(cameras, indent=2))
+    # The refine and render tools read camera-to-world poses from an npz.
+    np.savez(dst / "cameras.npz",
+             c2w=np.stack(c2ws), intrinsics=np.stack(Ks),
+             width=np.array([s[0] for s in sizes]), height=np.array([s[1] for s in sizes]))
 
-    # Stage 5 initializes the Gaussians from points.ply in the data dir; without
-    # it the parser finds no points and training cannot start. WorldMirror writes
-    # it beside its other outputs, not inside the images folder.
-    points_src = src / "points.ply"
-    if points_src.exists():
+    if args.keep_worldmirror_points:
+        points_src = src / "points.ply"
+        if not points_src.exists():
+            raise SystemExit(f"no points.ply at {points_src}; rerun without --keep-worldmirror-points")
         shutil.copy(points_src, dst / "points.ply")
-        print(f"points.ply copied ({points_src.stat().st_size / 1e6:.1f} MB)")
+        print(f"points.ply copied from WorldMirror ({points_src.stat().st_size / 1e6:.1f} MB), unmasked")
     else:
-        # A worldrecon run with --no_save_points leaves nothing to seed from.
-        raise SystemExit(
-            f"no points.ply at {points_src}; rerun worldrecon without --no_save_points"
-        )
+        pts = np.concatenate(points_pts)
+        cols = np.concatenate(points_cols)
+        write_points_ply(dst / "points.ply", pts, cols)
+        print(f"points.ply rebuilt from masked depth: {len(pts):,} points")
 
     print(f"views: {len(cameras)}")
+    print(f"dropped pixels: invalid (zero, non-finite or too far) {dropped['range']:,}, flying {dropped['edge']:,}, "
+          f"moving-object mask {dropped['mask']:,}, sky {dropped['sky']:,}")
     print(f"worst depth roundtrip relative error: {worst:.2e}")
     if worst > 1e-3:
         raise SystemExit("depth encoding lossy beyond float16 precision; check the writer")
@@ -212,6 +333,19 @@ def main() -> None:
     parser.add_argument("--images", default=None,
                         help="the images fed to worldrecon.pipeline; WorldMirror "
                              "does not copy them into its own output")
+    parser.add_argument("--masks", default=None,
+                        help="moving-object masks (0 = removed); defaults to <images>/../masks")
+    parser.add_argument("--prior-cameras", default=None,
+                        help="camera_params.json from the perspective splitter; use its known intrinsics")
+    parser.add_argument("--camera-override", default=None,
+                        help="experimental camera_params.json with model-frame poses and depth-resolution intrinsics")
+    parser.add_argument("--edge-rel", type=float, default=0.05,
+                        help="relative depth jump that marks a flying pixel")
+    parser.add_argument("--stride", type=int, default=2, help="pixel stride for seed points")
+    parser.add_argument("--seed-wedge-headings", type=int, default=0,
+                        help="experimental: seed only each view's central 360/headings-degree wedge; 0 disables")
+    parser.add_argument("--keep-worldmirror-points", action="store_true",
+                        help="copy WorldMirror's points.ply instead of rebuilding it (no masks applied)")
     args = parser.parse_args()
     convert(args)
 
